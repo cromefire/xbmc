@@ -27,6 +27,7 @@
 #include <androidjni/AudioManager.h>
 #include <androidjni/AudioTrack.h>
 #include <androidjni/Build.h>
+#include <androidjni/JNIThreading.h>
 #include <unistd.h>
 
 // This is an alternative to the linear weighted delay smoothing
@@ -264,6 +265,7 @@ bool CAESinkAUDIOTRACK::IsSupported(int sampleRateInHz, int channelConfig, int e
 
 bool CAESinkAUDIOTRACK::Initialize(AEAudioFormat &format, std::string &device)
 {
+  m_trackLost = false;
 
   // try to recover used device
   if (!m_hasIEC)
@@ -611,6 +613,7 @@ void CAESinkAUDIOTRACK::Deinitialize()
     m_at_jni->flush();
   }
   m_at_jni->release();
+  CheckTrackLost();
 
   m_duration_written = 0;
   m_headPos = 0;
@@ -641,6 +644,22 @@ bool CAESinkAUDIOTRACK::IsInitialized()
   return (m_at_jni && m_at_jni->getState() == CJNIAudioTrack::STATE_INITIALIZED);
 }
 
+bool CAESinkAUDIOTRACK::CheckTrackLost()
+{
+  // AudioTrack throws an IllegalStateException if Android dropped the native track, e.g. while HDMI
+  // is reconfigured. Left pending, it aborts the process at the next JNI class lookup.
+  JNIEnv* env = xbmc_jnienv();
+  if (env->ExceptionCheck())
+  {
+    env->ExceptionDescribe();
+    env->ExceptionClear();
+    if (!m_trackLost)
+      CLog::Log(LOGERROR, "CAESinkAUDIOTRACK - AudioTrack was lost");
+    m_trackLost = true;
+  }
+  return m_trackLost;
+}
+
 void CAESinkAUDIOTRACK::GetDelay(AEDelayStatus& status)
 {
   if (!m_at_jni)
@@ -655,6 +674,11 @@ void CAESinkAUDIOTRACK::GetDelay(AEDelayStatus& status)
   // for wrap safety, we need to do all ops on it in 32bit integer math.
 
   uint32_t head_pos = (uint32_t)m_at_jni->getPlaybackHeadPosition();
+  if (CheckTrackLost())
+  {
+    status.SetDelay(0);
+    return;
+  }
 
   // Wraparound - but only if we were not more than 0.1 seconds from wraparound away: samplerate / 10
   // we add max 50 ms packages - so should be sane that way
@@ -897,7 +921,8 @@ double CAESinkAUDIOTRACK::GetCacheTotal()
 // when it returns ActiveAESink will take the next buffer out of a queue
 unsigned int CAESinkAUDIOTRACK::AddPackets(uint8_t **data, unsigned int frames, unsigned int offset)
 {
-  if (!IsInitialized())
+  // an error makes ActiveAE reopen the sink
+  if (m_trackLost || !IsInitialized())
     return INT_MAX;
 
   // If the sink did not move twice the buffer size at least 400 ms in time it was opened
@@ -950,6 +975,8 @@ unsigned int CAESinkAUDIOTRACK::AddPackets(uint8_t **data, unsigned int frames, 
 
     if (m_at_jni->getPlayState() != CJNIAudioTrack::PLAYSTATE_PLAYING)
       m_at_jni->play();
+    if (CheckTrackLost())
+      return INT_MAX;
 
     bool retried = false;
     int size_left = size;
@@ -1093,6 +1120,7 @@ void CAESinkAUDIOTRACK::AddPause(unsigned int millis)
   // just sleep out the frames
   if (m_at_jni->getPlayState() != CJNIAudioTrack::PLAYSTATE_PAUSED)
     m_at_jni->pause();
+  CheckTrackLost();
 
   // This is a mixture to get it right between
   // blocking, sleeping roughly and GetDelay smoothing
@@ -1165,6 +1193,7 @@ void CAESinkAUDIOTRACK::Drain()
     m_at_jni->stop();
     // stay ready
     m_at_jni->pause();
+    CheckTrackLost();
   }
   m_duration_written = 0;
   m_headPos = 0;

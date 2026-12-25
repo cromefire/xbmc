@@ -57,7 +57,11 @@ protected:
   int AudioTrackWrite(char* audioData, int sizeInBytes, int64_t timestamp);
 
 private:
+  // clears a pending Java exception of the AudioTrack and remembers that the track is unusable
+  bool CheckTrackLost();
+
   jni::CJNIAudioTrack  *m_at_jni;
+  bool m_trackLost = false;
   int     m_jniAudioFormat;
 
   double                m_duration_written;
